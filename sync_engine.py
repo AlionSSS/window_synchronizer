@@ -67,6 +67,8 @@ GCL_STYLE = -26
 SM_CXDOUBLECLK = 36
 SM_CYDOUBLECLK = 37
 GWLP_WNDPROC = -4
+GA_ROOT = 2
+GA_ROOTOWNER = 3
 
 # 消息泵
 QS_ALLINPUT = 0x04FF
@@ -178,8 +180,18 @@ def _setup_prototypes():
 
     user32.GetWindowRect.restype = wintypes.BOOL
     user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+    user32.GetClientRect.restype = wintypes.BOOL
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
     user32.ScreenToClient.restype = wintypes.BOOL
     user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    user32.ClientToScreen.restype = wintypes.BOOL
+    user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetLastActivePopup.restype = wintypes.HWND
+    user32.GetLastActivePopup.argtypes = [wintypes.HWND]
 
     user32.GetWindowTextLengthW.restype = ctypes.c_int
     user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
@@ -468,6 +480,8 @@ class SyncEngine:
         # 钩子安装完成信号与失败原因（用于消除 install_hooks 的启动竞态）
         self._hooks_installed = threading.Event()
         self._hook_error: str | None = None
+        # 投递失败（如权限不一致被 UIPI 拒绝）只提示一次，避免刷屏
+        self._post_fail_notified: bool = False
 
         # 保存 ctypes 回调引用防止被 GC
         self._keyboard_proc: HOOKPROC | None = None
@@ -565,6 +579,38 @@ class SyncEngine:
             return None
         return (rect.left, rect.top, rect.right, rect.bottom)
 
+    @staticmethod
+    def _try_client_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+        """获取客户区矩形（屏幕坐标）。窗口失效或最小化（客户区为空）时返回 None。"""
+        rect = RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+            return None
+        width = rect.right - rect.left
+        height = rect.bottom - rect.top
+        if width <= 0 or height <= 0:
+            return None
+        origin = wintypes.POINT(0, 0)
+        if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+            return None
+        return (origin.x, origin.y, origin.x + width, origin.y + height)
+
+    @staticmethod
+    def _is_master_foreground(master_hwnd: int) -> bool:
+        """前台窗口是否为主控（兼容主控的弹出菜单 / 属主窗口）。"""
+        fg = int(user32.GetForegroundWindow() or 0)
+        if not fg:
+            return False
+        if fg == master_hwnd:
+            return True
+        try:
+            if int(user32.GetAncestor(fg, GA_ROOTOWNER) or 0) == master_hwnd:
+                return True
+            if int(user32.GetLastActivePopup(master_hwnd) or 0) == fg:
+                return True
+        except Exception:
+            pass
+        return False
+
     # ── 快照发布（钩子线程无锁读取） ─────────────────────────────
 
     def _publish_snapshot(self):
@@ -593,7 +639,7 @@ class SyncEngine:
             if nCode == HC_ACTION and self._running and self._mode.sync_keyboard:
                 master_hwnd = self._master_hwnd
                 if master_hwnd is not None:
-                    if int(user32.GetForegroundWindow() or 0) == master_hwnd:
+                    if self._is_master_foreground(master_hwnd):
                         kb = ctypes.cast(
                             lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)
                         ).contents
@@ -629,7 +675,9 @@ class SyncEngine:
         lparam = 1 | (scan_code << 16) | extended | context | transition_prev
 
         for hwnd in self._slave_hwnds:
-            user32.PostMessageW(hwnd, msg, vk_code, lparam & 0xFFFFFFFF)
+            if not user32.PostMessageW(hwnd, msg, vk_code, lparam & 0xFFFFFFFF):
+                if user32.IsWindow(hwnd):
+                    self._notify_post_failure()
 
     # ── 鼠标钩子 ─────────────────────────────────────────────────
 
@@ -665,17 +713,20 @@ class SyncEngine:
         is_up = spec is not None and msg == spec.up
         x, y = int(ms.pt.x), int(ms.pt.y)
 
-        master_rect = self._try_rect(master_hwnd)
+        master_rect = self._try_client_rect(master_hwnd)
         if not is_up:
-            # 按下/双击/移动/滚轮：仅在主控为前台且落点在其窗口内时转发
+            # 按下/双击/移动/滚轮：仅在主控为前台且落点在其客户区内时转发；
+            # 拖拽中（已向受控端投递 DOWN）允许光标移出主控窗口继续同步移动。
             if master_rect is None:
                 return
-            if int(user32.GetForegroundWindow() or 0) != master_hwnd:
+            if not self._is_master_foreground(master_hwnd):
                 return
-            if not (
+            inside = (
                 master_rect[0] <= x < master_rect[2]
                 and master_rect[1] <= y < master_rect[3]
-            ):
+            )
+            dragging = msg == WM_MOUSEMOVE and self._has_pressed_targets()
+            if not inside and not dragging:
                 return
 
         if msg == WM_MOUSEMOVE:
@@ -734,12 +785,15 @@ class SyncEngine:
         wparam = (self._pointer_state() | spec.mk) & 0xFFFF
         wparam |= spec.xbutton << 16
         for hwnd in slave_hwnds:
-            client = self._map_point(hwnd, master_rect, x, y)
+            screen = self._map_screen_point(hwnd, master_rect, x, y)
+            if screen is None:
+                continue
+            client = self._screen_to_client(hwnd, screen)
             if client is None:
                 continue
             self._remember_point(hwnd, client)
             post_msg = spec.down
-            if is_dbl and self._has_dblclks(hwnd):
+            if is_dbl and self._has_dblclks(hwnd, screen):
                 post_msg = spec.dblclk
             if self._post_mouse(
                 hwnd, post_msg, wparam, _pack_point(client[0], client[1])
@@ -764,14 +818,24 @@ class SyncEngine:
     def _map_screen_point(
         self, hwnd: int, master_rect, x: int, y: int
     ) -> tuple[int, int] | None:
-        """映射到受控窗口对应的屏幕坐标。"""
+        """映射到受控窗口客户区对应的屏幕坐标。"""
         if master_rect is None:  # 主控窗口已失效，无法换算
             return None
-        slave_rect = self._try_rect(hwnd)
+        slave_rect = self._try_client_rect(hwnd)
         if slave_rect is None:
-            self._forget_window(hwnd)
+            # 仅窗口真正失效时才清理；最小化导致客户区为空时保留状态
+            if not user32.IsWindow(hwnd):
+                self._forget_window(hwnd)
             return None
         return self._scale_point(master_rect, slave_rect, x, y)
+
+    @staticmethod
+    def _screen_to_client(hwnd: int, screen) -> tuple[int, int] | None:
+        """把屏幕坐标转换为指定窗口的客户区坐标。"""
+        pt = wintypes.POINT(screen[0], screen[1])
+        if not user32.ScreenToClient(hwnd, ctypes.byref(pt)):
+            return None
+        return int(pt.x), int(pt.y)
 
     def _map_point(
         self, hwnd: int, master_rect, x: int, y: int
@@ -780,10 +844,7 @@ class SyncEngine:
         screen = self._map_screen_point(hwnd, master_rect, x, y)
         if screen is None:
             return None
-        pt = wintypes.POINT(screen[0], screen[1])
-        if not user32.ScreenToClient(hwnd, ctypes.byref(pt)):
-            return None
-        return int(pt.x), int(pt.y)
+        return self._screen_to_client(hwnd, screen)
 
     # ── 配对状态维护 ─────────────────────────────────────────────
 
@@ -803,6 +864,11 @@ class SyncEngine:
         """该受控窗口是否仍欠着某个按键的松开消息。"""
         with self._pair_lock:
             return bool(self._slave_pressed.get(hwnd, 0) & mk)
+
+    def _has_pressed_targets(self) -> bool:
+        """是否有受控窗口正处于按下状态（即拖拽进行中）。"""
+        with self._pair_lock:
+            return any(self._slave_pressed.values())
 
     def _remember_point(self, hwnd: int, client: tuple[int, int]) -> None:
         with self._pair_lock:
@@ -884,14 +950,23 @@ class SyncEngine:
                     self._forget_window(hwnd)
         self._resync_mk_state()
 
-    @staticmethod
-    def _post_mouse(hwnd: int, msg: int, wparam: int, lparam: int) -> bool:
+    def _post_mouse(self, hwnd: int, msg: int, wparam: int, lparam: int) -> bool:
         """投递鼠标消息并返回是否成功（失败会被上层记录，避免状态残留）。"""
-        return bool(
+        ok = bool(
             user32.PostMessageW(
                 int(hwnd), int(msg), wparam & 0xFFFFFFFF, lparam & 0xFFFFFFFF
             )
         )
+        if not ok and user32.IsWindow(hwnd):
+            self._notify_post_failure()
+        return ok
+
+    def _notify_post_failure(self) -> None:
+        """投递被系统拒绝（如 UIPI 权限不一致）时提示一次。"""
+        if self._post_fail_notified:
+            return
+        self._post_fail_notified = True
+        self._notify("消息投递被拒绝：请以管理员身份运行本程序（与受控窗口权限一致）")
 
     # ── 双击 / 类样式 ────────────────────────────────────────────
 
@@ -912,13 +987,27 @@ class SyncEngine:
         self._last_down.pop(spec.mk, None)
         return True
 
-    def _has_dblclks(self, hwnd: int) -> bool:
-        """目标窗口类是否声明了 CS_DBLCLKS。"""
-        cached = self._dblclk_cache.get(hwnd)
+    def _has_dblclks(
+        self, hwnd: int, screen_point: tuple[int, int] | None = None
+    ) -> bool:
+        """实际接收双击的窗口类是否声明了 CS_DBLCLKS。
+
+        若光标落点处存在受控窗口的子控件，则以子控件的类样式为准；否则
+        回退到受控顶层窗口本身。
+        """
+        target = hwnd
+        if screen_point is not None:
+            child = int(
+                user32.WindowFromPoint(wintypes.POINT(screen_point[0], screen_point[1]))
+                or 0
+            )
+            if child and int(user32.GetAncestor(child, GA_ROOT) or 0) == hwnd:
+                target = child
+        cached = self._dblclk_cache.get(target)
         if cached is not None:
             return cached
-        has = bool(_get_class_style(hwnd) & CS_DBLCLKS)
-        self._dblclk_cache[hwnd] = has
+        has = bool(_get_class_style(target) & CS_DBLCLKS)
+        self._dblclk_cache[target] = has
         return has
 
     # ── 钩子管理 ─────────────────────────────────────────────────
@@ -985,6 +1074,7 @@ class SyncEngine:
         self._last_down.clear()
         self._last_move_ms = 0
         self._last_repair_ms = 0
+        self._post_fail_notified = False
 
     def _hook_thread_proc(self):
         """后台线程：安装钩子并运行消息泵。"""
